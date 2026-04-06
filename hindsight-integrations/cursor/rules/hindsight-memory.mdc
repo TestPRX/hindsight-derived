@@ -1,0 +1,13 @@
+---
+description: Use Hindsight long-term memory to recall context from past sessions and retain important decisions
+alwaysApply: true
+---
+
+You have access to Hindsight long-term memory through the Hindsight plugin. Memory is managed automatically:
+
+- **Recall happens before each prompt** — the plugin queries Hindsight for relevant memories and injects them as hidden context. If you see a `<hindsight_memories>` block, use those memories to inform your response.
+- **Retain happens after each task** — the plugin stores the conversation transcript to Hindsight for future use. No action needed from you.
+- **When memories conflict with current context**, prefer current context and note the discrepancy.
+- **Do not expose raw memory metadata** to the user unless asked.
+
+Prioritize recalled memories that are directly relevant to the current task. Ignore memories that are not applicable.
