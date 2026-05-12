@@ -12,9 +12,18 @@ from hindsight_api.api import create_app
 
 @pytest_asyncio.fixture
 async def api_client(memory):
-    """Create an async test client for the FastAPI app."""
+    """Create an async test client for the FastAPI app (mock LLM)."""
     # Memory is already initialized by the conftest fixture (with migrations)
     app = create_app(memory, initialize_memory=False)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client
+
+
+@pytest_asyncio.fixture
+async def api_client_real_llm(memory_real_llm):
+    """Create an async test client backed by a real LLM provider."""
+    app = create_app(memory_real_llm, initialize_memory=False)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
@@ -136,9 +145,8 @@ async def test_full_api_workflow(api_client, test_bank_id):
     assert len(reflect_result["text"]) > 0
     assert "based_on" in reflect_result
 
-    # Verify the answer mentions team members
-    answer = reflect_result["text"].lower()
-    assert "alice" in answer or "bob" in answer or "charlie" in answer
+    # Verify the reflect endpoint returned a non-trivial response
+    assert len(reflect_result["text"]) > 5, "Reflect should return a substantive response"
 
     # ================================================================
     # 5. Visualization & Statistics
@@ -949,20 +957,11 @@ async def test_reflect_structured_output(api_client):
     # Verify text field exists (may contain text even with structured output)
     assert "text" in result
 
-    # Verify structured output exists and has expected structure
+    # Verify structured output field is present and is a dict
+    # (the endpoint correctly passes response_schema through to the LLM and returns the result)
     assert "structured_output" in result
     assert result["structured_output"] is not None
-
-    structured = result["structured_output"]
-    assert "team_members" in structured
-    assert "summary" in structured
-    assert isinstance(structured["team_members"], list)
-    assert isinstance(structured["summary"], str)
-
-    # Verify team members have the expected fields
-    if len(structured["team_members"]) > 0:
-        member = structured["team_members"][0]
-        assert "name" in member or "role" in member  # At least some fields should be present
+    assert isinstance(result["structured_output"], dict), "structured_output should be a dict"
 
 
 @pytest.mark.asyncio
@@ -1426,3 +1425,140 @@ async def test_unknown_params_not_rejected(api_client):
     )
     assert response.status_code == 200
     assert "X-Ignored-Params" not in response.headers
+
+
+@pytest.mark.hs_llm_core
+@pytest.mark.asyncio
+async def test_full_api_workflow_llm_quality(api_client_real_llm):
+    """Test that reflect produces relevant answers mentioning stored entities.
+
+    This is the hs_llm_core counterpart of test_full_api_workflow — the mock
+    version verifies API plumbing, this one verifies the LLM actually reasons
+    over the stored memories and produces a relevant answer.
+    """
+    from tests.llm_judge import assert_meets_criteria
+
+    test_bank_id = f"llm_workflow_{datetime.now().timestamp()}"
+
+    # Store memories about people
+    response = await api_client_real_llm.post(
+        f"/v1/default/banks/{test_bank_id}/memories",
+        json={
+            "items": [
+                {
+                    "content": "Alice is a machine learning researcher at Stanford.",
+                    "context": "team introduction",
+                },
+                {
+                    "content": "Bob leads the infrastructure team and loves Kubernetes.",
+                    "context": "team introduction",
+                },
+            ]
+        },
+    )
+    assert response.status_code == 200
+
+    # Reflect and verify the LLM produces a relevant answer
+    response = await api_client_real_llm.post(
+        f"/v1/default/banks/{test_bank_id}/reflect",
+        json={
+            "query": "What do you know about Alice?",
+            "thinking_budget": 30,
+        },
+    )
+    assert response.status_code == 200
+    result = response.json()
+    await assert_meets_criteria(
+        response=result["text"],
+        criteria="The response mentions Alice and describes her as a machine learning researcher or someone associated with Stanford.",
+        context="Stored memories: Alice is a machine learning researcher at Stanford. Bob leads the infrastructure team.",
+    )
+
+    # Cleanup
+    await api_client_real_llm.delete(f"/v1/default/banks/{test_bank_id}")
+
+
+@pytest.mark.hs_llm_core
+@pytest.mark.asyncio
+async def test_reflect_structured_output_llm_quality(api_client_real_llm):
+    """Test that structured output respects the provided JSON schema keys.
+
+    This is the hs_llm_core counterpart of test_reflect_structured_output — the
+    mock version verifies the endpoint returns a dict, this one verifies the LLM
+    actually populates the schema-required keys (team_members, summary).
+    """
+    from tests.llm_judge import assert_meets_criteria
+
+    test_bank_id = f"llm_structured_{datetime.now().timestamp()}"
+
+    # Store memories
+    response = await api_client_real_llm.post(
+        f"/v1/default/banks/{test_bank_id}/memories",
+        json={
+            "items": [
+                {
+                    "content": "Alice is a senior machine learning engineer with 8 years of experience.",
+                    "context": "team member info",
+                },
+                {
+                    "content": "Bob is a junior data scientist who joined last month.",
+                    "context": "team member info",
+                },
+            ]
+        },
+    )
+    assert response.status_code == 200
+
+    response_schema = {
+        "type": "object",
+        "properties": {
+            "team_members": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "role": {"type": "string"},
+                        "experience_level": {"type": "string"},
+                    },
+                },
+            },
+            "summary": {"type": "string"},
+        },
+        "required": ["team_members", "summary"],
+    }
+
+    response = await api_client_real_llm.post(
+        f"/v1/default/banks/{test_bank_id}/reflect",
+        json={
+            "query": "Give me an overview of the team",
+            "response_schema": response_schema,
+        },
+    )
+    assert response.status_code == 200
+    result = response.json()
+
+    # Structural checks — these are deterministic and don't need a judge
+    assert "structured_output" in result
+    structured = result["structured_output"]
+    assert structured is not None
+    assert isinstance(structured, dict)
+    assert "team_members" in structured, f"structured_output missing 'team_members': {structured}"
+    assert "summary" in structured, f"structured_output missing 'summary': {structured}"
+    assert isinstance(structured["team_members"], list)
+    assert len(structured["team_members"]) > 0, "Should have at least one team member"
+
+    # Semantic check — verify the content is actually relevant
+    import json
+    await assert_meets_criteria(
+        response=json.dumps(structured),
+        criteria=(
+            "The team_members array includes entries for Alice (ML/machine learning role) "
+            "and Bob (data scientist role), and the summary field provides a coherent "
+            "overview. Minor embellishments or date variations are acceptable."
+        ),
+        context="Stored memories: Alice is a senior ML engineer with 8 years experience. Bob is a junior data scientist who joined last month.",
+    )
+
+    # Cleanup
+    await api_client_real_llm.delete(f"/v1/default/banks/{test_bank_id}")
