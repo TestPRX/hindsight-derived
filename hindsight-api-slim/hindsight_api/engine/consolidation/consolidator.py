@@ -15,6 +15,7 @@ NOTE: Observations are distinct from mental models (pinned reflections).
 - Mental models: user-defined queries stored in the mental_models table, refreshed on demand via reflect
 """
 
+import asyncio
 import json
 import logging
 import time
@@ -215,6 +216,15 @@ class ConsolidationPerfLog:
         self.total_obs_in_context += obs_count
         self.total_prompt_chars += prompt_chars
 
+    def __iadd__(self, other: "ConsolidationPerfLog") -> "ConsolidationPerfLog":
+        """Add another log's timings, llm_calls, and char counts into this one."""
+        for key, val in other.timings.items():
+            self.timings[key] = self.timings.get(key, 0) + val
+        self.llm_calls += other.llm_calls
+        self.total_obs_in_context += other.total_obs_in_context
+        self.total_prompt_chars += other.total_prompt_chars
+        return self
+
     def flush(self) -> None:
         """Flush all log lines to the logger."""
         total_time = time.time() - self.start_time
@@ -223,6 +233,249 @@ class ConsolidationPerfLog:
 
         log_output = header + "\n" + "\n".join(self.lines) + "\n" + footer
         logger.info(log_output)
+
+
+@dataclass
+class _BatchExecutionResult:
+    """Per-llm_batch outputs for parent aggregation after asyncio.gather."""
+
+    batch_num: int
+    memories_count: int
+    succeeded_ids: list[Any]
+    failed_ids: list[Any]
+    results: list[dict[str, Any]]
+    deleted: int
+    tags: set[str]
+    perf: ConsolidationPerfLog
+    elapsed: float
+
+
+@dataclass
+class _ResultDelta:
+    """Per-result counters returned by ``_record_result`` for per-batch log lines."""
+
+    created: int = 0
+    updated: int = 0
+    merged: int = 0
+    skipped: int = 0
+    failed: int = 0
+
+    def __iadd__(self, other: "_ResultDelta") -> "_ResultDelta":
+        self.created += other.created
+        self.updated += other.updated
+        self.merged += other.merged
+        self.skipped += other.skipped
+        self.failed += other.failed
+        return self
+
+
+def _record_result(stats: dict[str, int], result: dict[str, Any]) -> _ResultDelta:
+    """Apply one consolidation result to aggregate ``stats`` and return per-result deltas.
+
+    Both mutates ``stats`` and returns a delta so callers can build per-batch
+    counters in a single pass over results.
+    """
+    delta = _ResultDelta()
+    stats["memories_processed"] += 1
+    action = result.get("action")
+    if action == "created":
+        stats["observations_created"] += 1
+        stats["actions_executed"] += 1
+        delta.created = 1
+    elif action == "updated":
+        stats["observations_updated"] += 1
+        stats["actions_executed"] += 1
+        delta.updated = 1
+    elif action == "merged":
+        stats["observations_merged"] += 1
+        stats["actions_executed"] += 1
+        delta.merged = 1
+    elif action == "multiple":
+        c = result.get("created", 0)
+        u = result.get("updated", 0)
+        m = result.get("merged", 0)
+        stats["observations_created"] += c
+        stats["observations_updated"] += u
+        stats["observations_merged"] += m
+        stats["actions_executed"] += result.get("total_actions", 0)
+        delta.created = c
+        delta.updated = u
+        delta.merged = m
+    elif action == "skipped":
+        stats["skipped"] += 1
+        delta.skipped = 1
+    elif action == "failed":
+        stats["memories_failed"] += 1
+        delta.failed = 1
+    return delta
+
+
+def _merge_pass_result(existing: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """Combine two per-memory results from sibling multi-pass consolidation passes.
+
+    ``skipped`` is the weak default — any non-skipped pass wins. Two non-skipped
+    passes combine into ``"multiple"`` with summed created/updated counts.
+    """
+    existing_action = existing.get("action")
+    new_action = new.get("action")
+    if existing_action == "skipped":
+        return new
+    if new_action == "skipped":
+        return existing
+
+    existing_created = existing.get("created", 1 if existing_action == "created" else 0)
+    existing_updated = existing.get("updated", 1 if existing_action == "updated" else 0)
+    new_created = new.get("created", 1 if new_action == "created" else 0)
+    new_updated = new.get("updated", 1 if new_action == "updated" else 0)
+    return {
+        "action": "multiple",
+        "created": existing_created + new_created,
+        "updated": existing_updated + new_updated,
+        "merged": 0,
+        "total_actions": existing_created + existing_updated + new_created + new_updated,
+    }
+
+
+async def _is_op_cancelled(memory_engine: "MemoryEngine", operation_id: str | None) -> bool:
+    """True when ``operation_id`` is set and its async_operations row is no longer alive."""
+    if not operation_id:
+        return False
+    return not await memory_engine._check_op_alive(operation_id)
+
+
+def _resolve_obs_tags_list(memory_tags: list[str], scope_spec: Any) -> list[list[str]] | None:
+    """Translate a memory's ``observation_scopes`` value into concrete tag-set passes.
+
+    Returns ``None`` for single-pass (combined) consolidation, or a list of tag
+    sets for multi-pass consolidation (one observation pass per returned tag set).
+    """
+    if scope_spec == "per_tag":
+        return [[tag] for tag in memory_tags] if memory_tags else None
+    if scope_spec == "all_combinations":
+        if not memory_tags:
+            return None
+        return [list(combo) for r in range(1, len(memory_tags) + 1) for combo in combinations(memory_tags, r)]
+    if scope_spec == "combined" or scope_spec is None:
+        return None
+    return scope_spec  # explicit list[list[str]]
+
+
+async def _execute_one_llm_batch(
+    *,
+    bank_id: str,
+    llm_batch: list[dict[str, Any]],
+    llm_batch_num: int,
+    pool: Any,
+    memory_engine: "MemoryEngine",
+    llm_config: Any,
+    request_context: "RequestContext",
+    config: Any,
+    operation_id: str | None = None,
+) -> _BatchExecutionResult:
+    """Execute one llm_batch with adaptive split-on-failure.
+
+    All mutable state is local — safe to run concurrently via asyncio.gather.
+    Adaptive split (halve sub-batch on LLM failure, mark failed only at size=1)
+    remains serial within this batch; ordering is required by the split protocol.
+
+    ``operation_id`` enables per-sub-batch cancellation polling so a deleted bank
+    is honored mid-batch instead of waiting for the whole gather wave to drain.
+    """
+    batch_start = time.time()
+    batch_perf = ConsolidationPerfLog(bank_id)
+
+    all_results: list[dict[str, Any]] = []
+    all_deleted = 0
+    succeeded_ids: list[Any] = []
+    failed_ids: list[Any] = []
+
+    # tag_groups upstream keys only on tags, not on observation_scopes — so
+    # observation_scopes can vary across sub_batches even though tags don't.
+    # Resolve obs_tags_list per sub_batch from sub_batch[0] to preserve
+    # per-memory scope semantics under adaptive split.
+    shared_tags: list[str] = list(llm_batch[0].get("tags") or []) if llm_batch else []
+    batch_tags: set[str] = set(shared_tags)
+
+    pending: list[list[dict[str, Any]]] = [llm_batch]
+    while pending:
+        # Honor a deleted bank mid-wave instead of waiting for gather to drain.
+        if await _is_op_cancelled(memory_engine, operation_id):
+            break
+
+        sub_batch = pending.pop(0)
+        _obs_raw = sub_batch[0].get("observation_scopes") if sub_batch else None
+        _obs_parsed = json.loads(_obs_raw) if isinstance(_obs_raw, str) else _obs_raw
+        obs_tags_list = _resolve_obs_tags_list(sub_batch[0].get("tags") or [] if sub_batch else [], _obs_parsed)
+
+        # One conn per sub_batch (multi-pass consolidation reuses it across passes).
+        async with acquire_with_retry(pool) as conn:
+            sub_deleted: int = 0
+            sub_llm_failed = False
+            if obs_tags_list:
+                sub_results: list[dict[str, Any]] = []
+                for obs_tags in obs_tags_list:
+                    pass_results, pass_deleted, pass_failed = await _process_memory_batch(
+                        conn=conn,
+                        memory_engine=memory_engine,
+                        llm_config=llm_config,
+                        bank_id=bank_id,
+                        memories=sub_batch,
+                        request_context=request_context,
+                        perf=batch_perf,
+                        config=config,
+                        obs_tags_override=obs_tags,
+                    )
+                    sub_deleted += pass_deleted
+                    sub_llm_failed = sub_llm_failed or pass_failed
+                    if not sub_results:
+                        sub_results = pass_results
+                    else:
+                        sub_results = [_merge_pass_result(e, n) for e, n in zip(sub_results, pass_results)]
+            else:
+                sub_results, sub_deleted, sub_llm_failed = await _process_memory_batch(
+                    conn=conn,
+                    memory_engine=memory_engine,
+                    llm_config=llm_config,
+                    bank_id=bank_id,
+                    memories=sub_batch,
+                    request_context=request_context,
+                    perf=batch_perf,
+                    config=config,
+                )
+
+        all_deleted += sub_deleted
+
+        if sub_llm_failed and len(sub_batch) > 1:
+            # Split and retry with smaller batches
+            mid = len(sub_batch) // 2
+            logger.warning(
+                f"[CONSOLIDATION] bank={bank_id} LLM failed for sub-batch of {len(sub_batch)},"
+                f" splitting into {mid}/{len(sub_batch) - mid}"
+            )
+            pending[0:0] = [sub_batch[:mid], sub_batch[mid:]]
+        elif sub_llm_failed:
+            # batch_size=1 and still failing — mark as permanently failed for now
+            failed_ids.append(sub_batch[0]["id"])
+            all_results.append({"action": "failed"})
+            logger.warning(
+                f"[CONSOLIDATION] bank={bank_id} LLM failed for single memory"
+                f" {sub_batch[0]['id']}, marking consolidation_failed_at"
+            )
+        else:
+            succeeded_ids.extend(m["id"] for m in sub_batch)
+            all_results.extend(sub_results)
+
+    return _BatchExecutionResult(
+        batch_num=llm_batch_num,
+        memories_count=len(llm_batch),
+        succeeded_ids=succeeded_ids,
+        failed_ids=failed_ids,
+        results=all_results,
+        deleted=all_deleted,
+        tags=batch_tags,
+        perf=batch_perf,
+        elapsed=time.time() - batch_start,
+    )
 
 
 async def run_consolidation_job(
@@ -363,210 +616,122 @@ async def run_consolidation_job(
             for i in range(0, len(group), llm_batch_size):
                 llm_batches.append(group[i : i + llm_batch_size])
 
-        for llm_batch in llm_batches:
-            llm_batch_num += 1
-            llm_batch_start = time.time()
+        # Each llm_batch operates on disjoint memories (tag-group slicing produces
+        # non-overlapping subsets), so concurrent execution cannot race on memory_id.
+        # The tag-group security boundary is preserved: cross-tag memories never
+        # share an LLM call.
+        #
+        # consolidation_llm_max_concurrent is Optional[int] in HindsightConfig;
+        # fall back to the global llm_max_concurrent cap when unset. The bound
+        # here stacks on top of the global LLM semaphore in llm_wrapper.py —
+        # effective concurrency is min(this, the global cap).
+        consolidation_concurrency = config.consolidation_llm_max_concurrent or config.llm_max_concurrent
+        sem = asyncio.Semaphore(max(1, consolidation_concurrency))
 
-            # Snapshot perf and stats before this LLM batch
-            snap_timings = perf.timings.copy()
-            snap_llm_calls = perf.llm_calls
-            snap_total_chars = perf.total_prompt_chars
-            snap_stats = stats.copy()
-
-            # Track tags for mental model refresh filtering
-            for memory in llm_batch:
-                memory_tags = memory.get("tags") or []
-                if memory_tags:
-                    consolidated_tags.update(memory_tags)
-
-            # Process llm_batch with adaptive splitting: on LLM failure, halve the sub-batch
-            # and retry, down to batch_size=1. Only if a single-memory batch still fails is
-            # the memory marked with consolidation_failed_at and excluded from future runs
-            # until explicitly retried via the API.
-            all_results: list[dict[str, Any]] = []
-            all_deleted = 0
-            succeeded_ids: list[Any] = []
-            failed_ids: list[Any] = []
-
-            pending: list[list[dict[str, Any]]] = [llm_batch]
-            while pending:
-                sub_batch = pending.pop(0)
-
-                async with acquire_with_retry(pool) as conn:
-                    # Determine observation_scopes for this sub-batch. All memories share
-                    # the same tags (enforced by tag_groups), so we only check the first memory.
-                    # asyncpg returns JSONB columns as raw JSON strings, so parse if needed.
-                    _obs_raw = sub_batch[0].get("observation_scopes") if sub_batch else None
-                    _obs_parsed = json.loads(_obs_raw) if isinstance(_obs_raw, str) else _obs_raw
-
-                    # Resolve the scope spec into a concrete list[list[str]] (or None for combined).
-                    if _obs_parsed == "per_tag":
-                        _memory_tags = sub_batch[0].get("tags") or []
-                        obs_tags_list = [[tag] for tag in _memory_tags] if _memory_tags else None
-                    elif _obs_parsed == "all_combinations":
-                        _memory_tags = sub_batch[0].get("tags") or []
-                        obs_tags_list = (
-                            [
-                                list(combo)
-                                for r in range(1, len(_memory_tags) + 1)
-                                for combo in combinations(_memory_tags, r)
-                            ]
-                            if _memory_tags
-                            else None
-                        )
-                    elif _obs_parsed == "combined" or _obs_parsed is None:
-                        obs_tags_list = None  # single combined pass (default behaviour)
-                    else:
-                        # explicit list[list[str]]
-                        obs_tags_list = _obs_parsed
-
-                    sub_deleted: int = 0
-                    sub_llm_failed = False
-                    if obs_tags_list:
-                        # Multi-pass: run one observation consolidation pass per tag set
-                        sub_results: list[dict[str, Any]] = []
-                        for obs_tags in obs_tags_list:
-                            pass_results, pass_deleted, pass_failed = await _process_memory_batch(
-                                conn=conn,
-                                memory_engine=memory_engine,
-                                llm_config=llm_config,
-                                bank_id=bank_id,
-                                memories=sub_batch,
-                                request_context=request_context,
-                                perf=perf,
-                                config=config,
-                                obs_tags_override=obs_tags,
-                            )
-                            sub_deleted += pass_deleted
-                            sub_llm_failed = sub_llm_failed or pass_failed
-                            # Merge results: prefer non-skipped actions
-                            if not sub_results:
-                                sub_results = pass_results
-                            else:
-                                for i, (existing, new) in enumerate(zip(sub_results, pass_results)):
-                                    if existing.get("action") == "skipped" and new.get("action") != "skipped":
-                                        sub_results[i] = new
-                                    elif existing.get("action") != "skipped" and new.get("action") != "skipped":
-                                        # Both did something — combine into "multiple"
-                                        existing_created = existing.get(
-                                            "created", 1 if existing.get("action") == "created" else 0
-                                        )
-                                        existing_updated = existing.get(
-                                            "updated", 1 if existing.get("action") == "updated" else 0
-                                        )
-                                        new_created = new.get("created", 1 if new.get("action") == "created" else 0)
-                                        new_updated = new.get("updated", 1 if new.get("action") == "updated" else 0)
-                                        total = existing_created + existing_updated + new_created + new_updated
-                                        sub_results[i] = {
-                                            "action": "multiple",
-                                            "created": existing_created + new_created,
-                                            "updated": existing_updated + new_updated,
-                                            "merged": 0,
-                                            "total_actions": total,
-                                        }
-                    else:
-                        # Normal single pass using the memory's own tags
-                        sub_results, sub_deleted, sub_llm_failed = await _process_memory_batch(
-                            conn=conn,
-                            memory_engine=memory_engine,
-                            llm_config=llm_config,
-                            bank_id=bank_id,
-                            memories=sub_batch,
-                            request_context=request_context,
-                            perf=perf,
-                            config=config,
-                        )
-
-                all_deleted += sub_deleted
-
-                if sub_llm_failed and len(sub_batch) > 1:
-                    # Split and retry with smaller batches
-                    mid = len(sub_batch) // 2
-                    logger.warning(
-                        f"[CONSOLIDATION] bank={bank_id} LLM failed for sub-batch of {len(sub_batch)},"
-                        f" splitting into {mid}/{len(sub_batch) - mid}"
-                    )
-                    pending[0:0] = [sub_batch[:mid], sub_batch[mid:]]
-                elif sub_llm_failed:
-                    # batch_size=1 and still failing — mark as permanently failed for now
-                    failed_ids.append(sub_batch[0]["id"])
-                    all_results.append({"action": "failed"})
-                    logger.warning(
-                        f"[CONSOLIDATION] bank={bank_id} LLM failed for single memory"
-                        f" {sub_batch[0]['id']}, marking consolidation_failed_at"
-                    )
-                else:
-                    succeeded_ids.extend(m["id"] for m in sub_batch)
-                    all_results.extend(sub_results)
-
-            # Commit consolidated_at / consolidation_failed_at in a single DB round-trip
-            async with acquire_with_retry(pool) as conn:
-                if succeeded_ids:
-                    await conn.executemany(
-                        f"UPDATE {fq_table('memory_units')} SET consolidated_at = NOW() WHERE id = $1",
-                        [(mem_id,) for mem_id in succeeded_ids],
-                    )
-                if failed_ids:
-                    await conn.executemany(
-                        f"UPDATE {fq_table('memory_units')} SET consolidation_failed_at = NOW() WHERE id = $1",
-                        [(mem_id,) for mem_id in failed_ids],
-                    )
-
-            stats["observations_deleted"] += all_deleted
-            results = all_results
-
-            # Checkpoint: abort if the operation (and thus the bank) was deleted mid-run.
-            if operation_id and not await memory_engine._check_op_alive(operation_id):
-                logger.info(
-                    f"[CONSOLIDATION] bank={bank_id} operation {operation_id} cancelled (bank deleted), stopping early"
+        async def _bounded_batch(batch_num: int, batch: list[dict[str, Any]]) -> _BatchExecutionResult:
+            async with sem:
+                return await _execute_one_llm_batch(
+                    bank_id=bank_id,
+                    llm_batch=batch,
+                    llm_batch_num=batch_num,
+                    pool=pool,
+                    memory_engine=memory_engine,
+                    llm_config=llm_config,
+                    request_context=request_context,
+                    config=config,
+                    operation_id=operation_id,
                 )
-                return {"status": "cancelled", "bank_id": bank_id, **stats}
 
-            for result in results:
-                stats["memories_processed"] += 1
-                action = result.get("action")
-                if action == "created":
-                    stats["observations_created"] += 1
-                    stats["actions_executed"] += 1
-                elif action == "updated":
-                    stats["observations_updated"] += 1
-                    stats["actions_executed"] += 1
-                elif action == "merged":
-                    stats["observations_merged"] += 1
-                    stats["actions_executed"] += 1
-                elif action == "multiple":
-                    stats["observations_created"] += result.get("created", 0)
-                    stats["observations_updated"] += result.get("updated", 0)
-                    stats["observations_merged"] += result.get("merged", 0)
-                    stats["actions_executed"] += result.get("total_actions", 0)
-                elif action == "skipped":
-                    stats["skipped"] += 1
-                elif action == "failed":
-                    stats["memories_failed"] += 1
+        # return_exceptions=True so a single batch failure does not cancel siblings
+        # mid-wave. Without this, gather's first-exception cancellation would skip
+        # the post-wave UPDATE, leaving observation rows already inserted by
+        # successful batches without their consolidated_at marker — those memories
+        # would be re-consolidated on the next run, producing duplicate observations.
+        gather_results = await asyncio.gather(
+            *(_bounded_batch(num, batch) for num, batch in enumerate(llm_batches, start=llm_batch_num + 1)),
+            return_exceptions=True,
+        )
+        llm_batch_num += len(llm_batches)
 
-            # Per-LLM-batch log
-            llm_batch_time = time.time() - llm_batch_start
-            timing_parts = []
-            for key in ["recall", "llm", "embedding", "db_write"]:
-                if key in perf.timings:
-                    delta = perf.timings[key] - snap_timings.get(key, 0)
-                    timing_parts.append(f"{key}={delta:.3f}s")
-            input_tokens = int((perf.total_prompt_chars - snap_total_chars) / 4)
-            batch_created = stats["observations_created"] - snap_stats["observations_created"]
-            batch_updated = stats["observations_updated"] - snap_stats["observations_updated"]
-            batch_skipped = stats["skipped"] - snap_stats["skipped"]
-            batch_failed = stats["memories_failed"] - snap_stats["memories_failed"]
-            llm_calls_made = perf.llm_calls - snap_llm_calls
+        batch_results: list[_BatchExecutionResult] = []
+        first_batch_exc: BaseException | None = None
+        for r in gather_results:
+            if isinstance(r, BaseException):
+                if first_batch_exc is None:
+                    first_batch_exc = r
+                else:
+                    logger.error(
+                        f"[CONSOLIDATION] bank={bank_id} additional batch exception suppressed: {r!r}",
+                        exc_info=r,
+                    )
+            else:
+                batch_results.append(r)
+
+        # Single DB commit for all succeeded/failed IDs across the wave's
+        # successful batches. Each batch's IDs are disjoint by tag-grouping;
+        # IDs from cancelled/raised batches are intentionally absent so those
+        # memories will be re-attempted on the next consolidation run.
+        all_succeeded_ids: list[Any] = [mid for batch_result in batch_results for mid in batch_result.succeeded_ids]
+        all_failed_ids: list[Any] = [mid for batch_result in batch_results for mid in batch_result.failed_ids]
+        async with acquire_with_retry(pool) as conn:
+            if all_succeeded_ids:
+                await conn.executemany(
+                    f"UPDATE {fq_table('memory_units')} SET consolidated_at = NOW() WHERE id = $1",
+                    [(mem_id,) for mem_id in all_succeeded_ids],
+                )
+            if all_failed_ids:
+                await conn.executemany(
+                    f"UPDATE {fq_table('memory_units')} SET consolidation_failed_at = NOW() WHERE id = $1",
+                    [(mem_id,) for mem_id in all_failed_ids],
+                )
+
+        # Single pass: merge per-batch perf, accumulate tags + stats, and emit
+        # the per-batch log line. Each batch's perf was captured locally so
+        # timings/llm_calls don't race across concurrent gather participants.
+        for batch_result in batch_results:
+            perf += batch_result.perf
+            consolidated_tags.update(batch_result.tags)
+            stats["observations_deleted"] += batch_result.deleted
+
+            batch_counters = _ResultDelta()
+            for result in batch_result.results:
+                batch_counters += _record_result(stats, result)
+
+            timing_parts = [
+                f"{k}={batch_result.perf.timings[k]:.3f}s"
+                for k in ("recall", "llm", "embedding", "db_write")
+                if k in batch_result.perf.timings
+            ]
+            input_tokens = int(batch_result.perf.total_prompt_chars / 4)
+            failed_part = f" failed={batch_counters.failed}" if batch_counters.failed else ""
+            merged_part = f" merged={batch_counters.merged}" if batch_counters.merged else ""
             logger.info(
-                f"[CONSOLIDATION] bank={bank_id} llm_batch #{llm_batch_num}"
-                f" ({len(llm_batch)} memories, {llm_calls_made} llm calls)"
+                f"[CONSOLIDATION] bank={bank_id} llm_batch #{batch_result.batch_num}"
+                f" ({batch_result.memories_count} memories, {batch_result.perf.llm_calls} llm calls)"
                 f" | {stats['memories_processed']}/{total_count} processed"
                 f" | {', '.join(timing_parts)}"
-                f" | created={batch_created} updated={batch_updated} skipped={batch_skipped}"
-                + (f" failed={batch_failed}" if batch_failed else "")
-                + f" | input_tokens=~{input_tokens}"
-                f" | avg={llm_batch_time / len(llm_batch):.3f}s/memory"
+                f" | created={batch_counters.created}"
+                f" updated={batch_counters.updated}"
+                f"{merged_part}"
+                f" skipped={batch_counters.skipped}"
+                f"{failed_part}"
+                f" | input_tokens=~{input_tokens}"
+                f" | avg={batch_result.elapsed / batch_result.memories_count:.3f}s/memory"
             )
+
+        # Re-raise the first batch exception now that DB state is consistent
+        # for everything that did succeed. The worker poller's standard
+        # exception handling marks the operation row failed for retry.
+        if first_batch_exc is not None:
+            raise first_batch_exc
+
+        # End-of-wave checkpoint (per-sub-batch checks inside _execute_one_llm_batch
+        # already shorten the in-wave cancellation window).
+        if await _is_op_cancelled(memory_engine, operation_id):
+            logger.info(
+                f"[CONSOLIDATION] bank={bank_id} operation {operation_id} cancelled (bank deleted), stopping early"
+            )
+            return {"status": "cancelled", "bank_id": bank_id, **stats}
 
         # Update round budget after processing this DB fetch batch
         if round_limit_enabled:
